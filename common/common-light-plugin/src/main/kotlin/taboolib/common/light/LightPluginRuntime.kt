@@ -108,15 +108,30 @@ object LightPluginRuntime {
     }
 
     /**
-     * 解析原生轻插件的数据目录根：与宿主普通插件保持在同一 `plugins/` 目录（取宿主 `dataFolder` 的父目录，缺失或无父目录时回退 `./plugins`）。
-     *
-     * 普通 TabooLib 插件放入 `light-plugins/` 作为轻插件运行时，其 `dataFolder`（`plugins/<id>`）与放在 `plugins/` 下完全一致。
+     * 解析原生轻插件的数据目录根：
+     * - 未配置时默认与宿主普通插件同级位于 `plugins/`（取宿主 `dataFolder` 的父目录，缺失或无父目录时回退 `./plugins`）；
+     * - 可通过 `-Dtaboolib.light-plugins-data` 或 `env.properties` 中的 `file-light-plugins-data` 覆盖：
+     *   - `self`：与当前原生轻插件目录一致（即 [directory]，数据落于 `light-plugins/<id>/`）；
+     *   - `plugins`：强制回退默认 `plugins/` 目录；
+     *   - 其余路径（如 `light-plugins`、`plugins/Frontier` 或绝对路径）：按对应目录解析，数据落于 `<路径>/<id>/`。
      *
      * @param hostContext 承载宿主插件上下文
      * @return 原生轻插件数据根目录
      */
     @JvmStatic
     fun dataRoot(hostContext: PluginContext): File {
+        val configured = Environment.fileLightPluginsData()
+        if (configured != null) {
+            return when {
+                configured.equals("self", ignoreCase = true) -> directory()
+                configured.equals("plugins", ignoreCase = true) -> defaultPluginsDataRoot(hostContext)
+                else -> File(configured)
+            }
+        }
+        return defaultPluginsDataRoot(hostContext)
+    }
+
+    private fun defaultPluginsDataRoot(hostContext: PluginContext): File {
         val hostData = hostContext.dataFolder ?: runCatching { getDataFolder(hostContext) }.getOrNull()
         return hostData?.parentFile ?: File("plugins")
     }
@@ -174,6 +189,22 @@ object LightPluginRuntime {
         }
         if (!initialBootDone.get()) {
             scheduleInitialBoot(container, newHost)
+        }
+    }
+
+    /**
+     * 响应某个原生插件停用或分离，先按拓扑逆序卸载原生容器中直接或间接依赖它的轻插件。
+     *
+     * @param pluginContext 即将停用或已分离的原生插件上下文
+     */
+    internal fun onNativePluginDetach(pluginContext: PluginContext) {
+        val container = synchronized(lock) { nativeContainer } ?: return
+        if (container.isClosed) {
+            return
+        }
+        val results = container.unloadNativeDependents(pluginContext.pluginId)
+        if (results.isNotEmpty()) {
+            logLoadSummary("Unloaded dependents of '${pluginContext.pluginId}':", container.hostId, results)
         }
     }
 
