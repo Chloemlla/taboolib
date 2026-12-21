@@ -15,9 +15,12 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 /**
  * 全服共享运行时层管理器（{@link DepsLayer} 共享底座依赖层 + {@link CoreLayer} 共享框架核层）、
@@ -39,6 +42,9 @@ public final class RuntimeLayers {
 
     /** 跨加载器共享的重定位三方依赖包前缀命名空间（位于 {@link ClassLoaderBridge#sharedMap(String)} 下）。 */
     private static final String NS_CORE_RELOCATED = "core-relocated-prefixes";
+
+    /** 按共享核注册 ID 隔离的运行期挂载依赖精确包名表前缀（位于 {@link ClassLoaderBridge#sharedMap(String)} 下）。 */
+    private static final String NS_CORE_PACKAGES_PREFIX = "core-dep-packages:";
 
     /** 保护全局 {@link #depsLayer} 单例视图读写的互斥锁。 */
     private static final Object DEPS_LOCK = new Object();
@@ -65,8 +71,20 @@ public final class RuntimeLayers {
      * @throws IllegalStateException    运行期热装要求高于已挂载共享核版本时抛出（拒绝同包脑裂）
      */
     public static Session openSession(PluginManifest manifest, PluginManifest.MergedManifest merged, ClassLoader serverParent) {
+        return openSession(manifest, merged, serverParent, null);
+    }
+
+    /**
+     * 开启挂载前会话，允许通过环境属性 {@code core-version} 显式锁定共享核版本（用于兼容未包含新仲裁逻辑的旧插件）。
+     */
+    public static Session openSession(PluginManifest manifest, PluginManifest.MergedManifest merged, ClassLoader serverParent, Properties env) {
         if (!manifest.isSharedMode()) {
             throw new IllegalArgumentException("Manifest is not in shared runtime mode: " + manifest.pluginId);
+        }
+        String coreOverride = env != null ? env.getProperty("core-version") : null;
+        if (coreOverride != null) {
+            coreOverride = coreOverride.trim();
+            if (coreOverride.isEmpty()) coreOverride = null;
         }
         DepsLayer deps = acquireDeps(serverParent, manifest.pluginId);
         CoreLayer core;
@@ -77,6 +95,10 @@ public final class RuntimeLayers {
             if (mounted != null && mounted.activePluginCount() > 0) {
                 targetVer = mounted.version;
                 targetBuild = mounted.build;
+            } else if (coreOverride != null) {
+                targetVer = coreOverride;
+                targetBuild = 0;
+                System.out.println("[TabooLib] Core version pinned via core-version override: " + coreOverride + " (series " + manifest.series + ")");
             } else if (merged != null && !merged.isEmpty() && PluginManifest.compareVersion(merged.version, merged.build, targetVer, targetBuild) >= 0) {
                 targetVer = merged.version;
                 targetBuild = merged.build;
@@ -84,10 +106,13 @@ public final class RuntimeLayers {
             core = acquireCore(manifest.series, targetVer, targetBuild, deps, manifest.pluginId);
             // 仅对 CoreLayer（TabooLib 版本）做防分裂门禁；不对 DepsLayer 已挂载的 Kotlin / Coroutines 版本做热装校验。
             // 已知且不会处理：正常开机同服由 Pre-scan 统一取最高 Kotlin / Coroutines 版本；若开机已锁定低版本 Kotlin 后运行期热装更高版本 Kotlin 插件，可能因缺少高版本 stdlib API 而失败，需重启生效。
-            if (PluginManifest.compareVersion(manifest.version, manifest.build, core.version, core.build) > 0) {
+            if (coreOverride == null && PluginManifest.compareVersion(manifest.version, manifest.build, core.version, core.build) > 0) {
                 releaseCore(core);
                 releaseDeps(deps);
                 throw new IllegalStateException("REFUSE_SPLIT_RUNTIME: plugin '" + manifest.pluginId + "' requires " + manifest.version + " > mounted " + core.version + " for series " + manifest.series + ". Refusing split-brain private RuntimeCL under shared package '" + ModuleLoader.ROOT_PACKAGE + "'; restart server to merge via Pre-scan.");
+            }
+            if (coreOverride == null && !manifest.version.equals(core.version) && manifest.build == 0 && core.build == 0) {
+                System.err.println("[TabooLib] WARNING: plugin '" + manifest.pluginId + "' declares " + manifest.version + " (no build id) but mounted core is " + core.version + " (no build id); hash versions cannot be ordered reliably.");
             }
         }
         return new Session(manifest, deps, core);
@@ -185,6 +210,129 @@ public final class RuntimeLayers {
         ClassLoaderBridge.sharedMap(NS_CORE_RELOCATED).put(normalized, Boolean.TRUE);
     }
 
+    /**
+     * 扫描并登记已挂载至 {@link CoreLayer} 的运行期依赖 JAR 内的精确包名集合，
+     * 使插件侧 {@link ClassLoaderRouter} 能按需委托共享核加载暴露的三方类（如未重定位的 {@code io.lettuce.core.*}
+     * 及重定位后的 {@code org.apache.commons.pool2_2_12_1.*}），同时不影响未挂载包（如服务端 Netty）。
+     *
+     * @param coreLoader 目标共享框架核类加载器
+     * @param jarFile    已挂载的最终 JAR 文件
+     */
+    public static void registerCoreDependencyJar(ClassLoader coreLoader, File jarFile) {
+        if (coreLoader == null || jarFile == null || !jarFile.isFile()) {
+            return;
+        }
+        String coreId = ClassLoaderRegistry.findId(coreLoader);
+        if (coreId == null || !coreId.startsWith(CORE_LAYER_PREFIX)) {
+            return;
+        }
+        Map<String, Object> packages = ClassLoaderBridge.sharedMap(corePackagesNamespace(coreId));
+        try (JarFile jar = new JarFile(jarFile)) {
+            Enumeration<JarEntry> entries = jar.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String name = entry.getName();
+                if (!name.endsWith(".class")) {
+                    continue;
+                }
+                if (name.startsWith("META-INF/versions/")) {
+                    int nextSlash = name.indexOf('/', "META-INF/versions/".length());
+                    if (nextSlash < 0) {
+                        continue;
+                    }
+                    name = name.substring(nextSlash + 1);
+                }
+                if (name.startsWith("META-INF/") || "module-info.class".equals(name)) {
+                    continue;
+                }
+                int lastSlash = name.lastIndexOf('/');
+                if (lastSlash <= 0) {
+                    continue;
+                }
+                packages.put(name.substring(0, lastSlash).replace('/', '.'), Boolean.TRUE);
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static String corePackagesNamespace(String coreId) {
+        return NS_CORE_PACKAGES_PREFIX + coreId;
+    }
+
+    /**
+     * 暴露 {@link CoreLayer} 运行期按需挂载依赖（如未重定位的 {@code io.lettuce.core.*} 与重定位三方包）的轻量只读视图；
+     * 未命中登记包名时直接以无堆栈 {@link FastClassNotFoundException} 放行回退至插件原始父加载器，
+     * 避免劫持服务端同名库或根路径资源。
+     */
+    private static final class CoreDependencyViewClassLoader extends ClassLoader {
+        static {
+            ClassLoader.registerAsParallelCapable();
+        }
+
+        private final ClassLoader core;
+        private final Map<String, Object> packages;
+        private final Map<String, Object> relocated;
+
+        CoreDependencyViewClassLoader(ClassLoader core, String coreId) {
+            super(null);
+            this.core = core;
+            this.packages = ClassLoaderBridge.sharedMap(corePackagesNamespace(coreId));
+            this.relocated = ClassLoaderBridge.sharedMap(NS_CORE_RELOCATED);
+        }
+
+        private boolean matchesPackage(String pkg) {
+            if (pkg.isEmpty()) {
+                return false;
+            }
+            if (!packages.isEmpty() && packages.containsKey(pkg)) {
+                return true;
+            }
+            if (!relocated.isEmpty()) {
+                String withDot = pkg + ".";
+                for (String prefix : relocated.keySet()) {
+                    if (withDot.startsWith(prefix)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && matchesPackage(name.substring(0, dot))) {
+                return core.loadClass(name);
+            }
+            throw new FastClassNotFoundException(name);
+        }
+
+        @Override
+        public URL getResource(String name) {
+            if (name != null) {
+                int slash = name.lastIndexOf('/');
+                if (slash > 0 && matchesPackage(name.substring(0, slash).replace('/', '.'))) {
+                    return core.getResource(name);
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public Enumeration<URL> getResources(String name) throws IOException {
+            if (name != null) {
+                int slash = name.lastIndexOf('/');
+                if (slash > 0 && matchesPackage(name.substring(0, slash).replace('/', '.'))) {
+                    return core.getResources(name);
+                }
+            }
+            return Collections.emptyEnumeration();
+        }
+    }
+
     private static boolean isCoreRelocatedClass(String name) {
         Map<String, Object> prefixes = ClassLoaderBridge.sharedMap(NS_CORE_RELOCATED);
         if (prefixes.isEmpty()) {
@@ -234,6 +382,10 @@ public final class RuntimeLayers {
                 CoreLayer existing = CORE_LAYERS.get(core.series);
                 if (existing != null && existing.classLoader() == core.classLoader()) {
                     CORE_LAYERS.remove(core.series);
+                    ClassLoaderBridge.sharedMap(corePackagesNamespace(core.shared.id())).clear();
+                    if (CORE_LAYERS.isEmpty()) {
+                        ClassLoaderBridge.sharedMap(NS_CORE_RELOCATED).clear();
+                    }
                 }
             }
         }
@@ -284,6 +436,9 @@ public final class RuntimeLayers {
      * 清空内存中的共享层视图缓存与共享锁表（仅供测试环境重置）。
      */
     static void clearState() {
+        for (CoreLayer layer : CORE_LAYERS.values()) {
+            ClassLoaderBridge.sharedMap(corePackagesNamespace(layer.shared.id())).clear();
+        }
         CORE_LAYERS.clear();
         ClassLoaderBridge.sharedMap(NS_CORE_RELOCATED).clear();
         synchronized (DEPS_LOCK) {
@@ -375,9 +530,10 @@ public final class RuntimeLayers {
                         core.attachModule(e.getKey(), e.getValue().toURI().toURL());
                     }
                 }
-                List<ClassLoaderRouter.Route> routes = new ArrayList<>(2);
+                List<ClassLoaderRouter.Route> routes = new ArrayList<>(3);
                 routes.add(ClassLoaderRouter.Route.of(ModuleLoader.DEPS_PACKAGE + ".", deps.classLoader()));
                 routes.add(ClassLoaderRouter.Route.of(ModuleLoader.ROOT_PACKAGE + ".", core.classLoader()));
+                routes.add(ClassLoaderRouter.Route.of("", new CoreDependencyViewClassLoader(core.classLoader(), core.shared.id())));
                 router = ClassLoaderRouter.attach(pluginClassLoader, routes);
                 if (scheduleCoroutinesWarmup) {
                     deps.warmupCoroutinesAsync(ModuleLoader.DEPS_PACKAGE + ".kotlinx.coroutines");

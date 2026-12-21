@@ -33,6 +33,10 @@ val commitId = providers.exec {
     commandLine("git", "rev-parse", "--short=7", "HEAD")
 }.standardOutput.asText.map { it.trim() }.get()
 
+val buildId = providers.exec {
+    commandLine("git", "rev-list", "--count", "HEAD")
+}.standardOutput.asText.map { it.trim() }.get()
+
 allprojects {
     version = "$version-$commitId"
 }
@@ -106,6 +110,12 @@ subprojects {
 
     tasks.withType<ShadowJar> {
         archiveClassifier.set("")
+        manifest {
+            attributes(
+                "TabooLib-Build" to buildId,
+                "TabooLib-Commit" to commitId,
+            )
+        }
         if (project.name != "boot" && project.name != "common-core") {
             relocate("org.tabooproject", "taboolib.library")
         }
@@ -219,6 +229,23 @@ fun PublishingExtension.applyToSub(subProject: Project) {
             // 构件
             artifact(subProject.tasks["kotlinSourcesJar"])
             artifact(subProject.tasks["shadowJar"])
+            // 将 compileOnlyApi 声明的外部三方依赖写入 POM（不打进 shadowJar），保证消费者编译期自动传递
+            pom.withXml {
+                val exported = subProject.configurations.findByName("compileOnlyApi")
+                    ?.dependencies
+                    ?.filterIsInstance<org.gradle.api.artifacts.ExternalModuleDependency>()
+                    .orEmpty()
+                if (exported.isNotEmpty()) {
+                    val depsNode = asNode().appendNode("dependencies")
+                    exported.forEach { dep ->
+                        val depNode = depsNode.appendNode("dependency")
+                        depNode.appendNode("groupId", dep.group)
+                        depNode.appendNode("artifactId", dep.name)
+                        dep.version?.let { depNode.appendNode("version", it) }
+                        depNode.appendNode("scope", "compile")
+                    }
+                }
+            }
             println("> Apply \"$groupId:$artifactId:$version\"")
         }
     }

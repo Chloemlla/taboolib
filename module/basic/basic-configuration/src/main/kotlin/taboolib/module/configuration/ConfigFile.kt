@@ -6,12 +6,15 @@ import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingMode
 import org.tabooproject.reflex.Reflex.Companion.setProperty
 import taboolib.common.TabooLib
+import taboolib.common.function.ScopedWeakRegistry
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.io.File
 import java.io.InputStream
 import java.io.Reader
 import java.text.SimpleDateFormat
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -38,13 +41,31 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
     override val reloadGeneration: Int
         get() = reloadGenerationCounter.get()
 
-    // 存储重载回调的列表
+    // 无上下文时注册的重载回调
     private val reloadCallback = CopyOnWriteArrayList<Runnable>()
+
+    // 按所属 PluginContext 聚合的重载回调（每个 (ConfigFile, PluginContext) 仅注册一次弱引用清理钩子）
+    private val scopedReloadCallbacks = ConcurrentHashMap<PluginContext, CopyOnWriteArrayList<Runnable>>()
+
+    private fun fireReloadCallbacks() {
+        reloadCallback.forEach { it.run() }
+        val iterator = scopedReloadCallbacks.entries.iterator()
+        while (iterator.hasNext()) {
+            val (ownerCtx, callbacks) = iterator.next()
+            if (ownerCtx.isClosed) {
+                scopedReloadCallbacks.remove(ownerCtx, callbacks)
+                continue
+            }
+            ScopedContext.runWith(ownerCtx) {
+                callbacks.forEach { it.run() }
+            }
+        }
+    }
 
     /**
      * 添加一个在配置重载时执行的回调。
      * 若当前线程绑定了 {@link taboolib.common.runtime.PluginContext}，则回调执行时自动恢复原上下文，
-     * 并在该插件卸载关闭时自动注销监听，避免回调串台与闭包内存泄漏。
+     * 并在该插件卸载关闭时统一注销（每个插件上下文仅挂一次弱引用清理钩子）。
      *
      * @param runnable 要执行的回调
      */
@@ -57,20 +78,19 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         if (ownerCtx.isClosed) {
             return
         }
-        lateinit var wrapped: Runnable
-        wrapped = Runnable {
-            if (ownerCtx.isClosed) {
-                reloadCallback.remove(wrapped)
-                return@Runnable
-            }
-            ScopedContext.runWith(ownerCtx) {
-                runnable.run()
-            }
+        var created = false
+        val callbacks = scopedReloadCallbacks.computeIfAbsent(ownerCtx) {
+            created = true
+            CopyOnWriteArrayList()
         }
-        reloadCallback.add(wrapped)
-        ownerCtx.addCloseable(AutoCloseable {
-            reloadCallback.remove(wrapped)
-        })
+        callbacks.add(runnable)
+        if (created) {
+            // 仅向每个 PluginContext 注册一次弱引用清理钩子，不按 ConfigFile 实例累积 CloseableNode 或强捕获 callbacks
+            reloadRegistry.register(this, ownerCtx)
+        }
+        if (ownerCtx.isClosed) {
+            scopedReloadCallbacks.remove(ownerCtx, callbacks)
+        }
     }
 
     private fun warnSafe(message: String) {
@@ -128,7 +148,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
             throw ex
         }
         reloadGenerationCounter.incrementAndGet()
-        reloadCallback.forEach { it.run() }
+        fireReloadCallbacks()
     }
 
     /**
@@ -146,7 +166,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
             throw t
         }
         reloadGenerationCounter.incrementAndGet()
-        reloadCallback.forEach { it.run() }
+        fireReloadCallbacks()
     }
 
     /**
@@ -158,7 +178,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         clear()
         parser().parse(reader, root, ParsingMode.REPLACE)
         reloadGenerationCounter.incrementAndGet()
-        reloadCallback.forEach { it.run() }
+        fireReloadCallbacks()
     }
 
     /**
@@ -170,7 +190,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         clear()
         parser().parse(inputStream, root, ParsingMode.REPLACE)
         reloadGenerationCounter.incrementAndGet()
-        reloadCallback.forEach { it.run() }
+        fireReloadCallbacks()
     }
 
     /**
@@ -207,5 +227,12 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
      */
     private fun parser(): ConfigParser<out Config> {
         return root.configFormat().createParser()
+    }
+
+    companion object {
+
+        private val reloadRegistry = ScopedWeakRegistry<ConfigFile>("ConfigFile.reloadCleanup") { cfg ->
+            cfg.scopedReloadCallbacks.keys.removeIf { it.isClosed }
+        }
     }
 }
