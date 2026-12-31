@@ -8,8 +8,6 @@ import taboolib.common.TabooLib;
 
 import java.io.File;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 
 /**
@@ -53,62 +51,13 @@ public final class PluginContext implements AutoCloseable {
     private volatile boolean stopped = false;
 
     /** 按生命周期阶段分组的待执行任务队列。 */
-    private final ConcurrentHashMap<LifeCycle, List<LifeCycleTask>> lifeCycleTasks = new ConcurrentHashMap<>();
+    private final Map<LifeCycle, List<LifeCycleTask>> lifeCycleTasks = Collections.synchronizedMap(new EnumMap<>(LifeCycle.class));
 
-    /** 基于 {@link ContextKey} 对象身份索引的单插件类型安全作用域数据表。 */
-    private final ConcurrentHashMap<ContextKey<?>, Object> data = new ConcurrentHashMap<>();
-
-    /**
-     * 可在 {@link #close()} 前以 O(1) 摘除的关闭回调节点（双向链表，保持注册逆序关闭且摘除后立刻断开强引用）。
-     */
-    private final class CloseableNode implements AutoCloseable {
-
-        private CloseableNode prev;
-        private CloseableNode next;
-        private AutoCloseable action;
-        private boolean linked = true;
-
-        private CloseableNode(AutoCloseable action) {
-            this.action = action;
-        }
-
-        @Override
-        public void close() {
-            synchronized (closeLock) {
-                if (!linked) {
-                    return;
-                }
-                unlinkNodeLocked(this);
-            }
-        }
-    }
-
-    private static final AutoCloseable NOOP_CLOSEABLE = () -> {};
-
-    /** 单个上下文挂载关闭回调的高水位告警初始阈值（按 4 倍指数退避重复告警）。 */
-    private static final int CLOSEABLE_WARN_INITIAL_THRESHOLD = 512;
-
-    /** 保护 {@link #closed} 状态与关闭回调双向链表并发读写的互斥锁。 */
-    private final Object closeLock = new Object();
-
-    /** 需在 {@link #close()} 时按逆序关闭的资源双向链表头/尾节点及活跃数量。 */
-    private CloseableNode closeableHead;
-
-    private CloseableNode closeableTail;
-
-    private int closeableCount;
-
-    /** {@link #registerCloseableOnce(Object, AutoCloseable)} 的去重键集合（延迟分配，关闭时清空）。 */
-    private Set<Object> onceCloseableKeys;
-
-    /** 下一次触发关闭回调堆积告警的水位阈值。 */
-    private int nextCloseableWarnThreshold = CLOSEABLE_WARN_INITIAL_THRESHOLD;
+    /** 作用域管理 ContextKey 数据及其清理动作，所有写入与卸载共用同一把锁。 */
+    private final ContextScope scope;
 
     /** 除主类加载器外通过 {@link #attachClassLoader(ClassLoader)} 额外绑定的附属类加载器列表。 */
-    private final List<ClassLoader> boundClassLoaders = new CopyOnWriteArrayList<>();
-
-    /** 幂等关闭标记。 */
-    private volatile boolean closed = false;
+    private final List<ClassLoader> boundClassLoaders = new ArrayList<>();
 
     /**
      * 构造必填参数齐全的插件微内核上下文，并自动登记主类加载器映射；
@@ -166,6 +115,7 @@ public final class PluginContext implements AutoCloseable {
             @Nullable PluginContext parent
     ) {
         this.pluginId = pluginId;
+        this.scope = new ContextScope(pluginId);
         this.pluginVersion = pluginVersion != null ? pluginVersion : "0.0.0";
         this.dataFolder = dataFolder;
         this.jarFile = jarFile;
@@ -219,16 +169,21 @@ public final class PluginContext implements AutoCloseable {
      * @return 当前上下文实例
      */
     public PluginContext pluginPackage(@Nullable String pluginPackage) {
-        String previous = this.pluginPackage;
-        this.pluginPackage = pluginPackage;
-        ClassLoader loader = this.pluginClassLoader;
-        if (loader != null) {
-            if (previous != null && !previous.isEmpty() && !previous.equals(pluginPackage)) {
-                TabooLib.unbindContextHolder(loader, previous, this);
-            }
-            if (pluginPackage != null && !pluginPackage.isEmpty() && !closed) {
-                TabooLib.bindContextHolder(loader, pluginPackage, this);
-            }
+        String previous;
+        synchronized (scope) {
+            scope.requireOpen();
+            previous = this.pluginPackage;
+            this.pluginPackage = pluginPackage;
+        }
+
+        // Holder 绑定可能触发类加载，必须在锁外执行。期间若发生卸载或换包，撤回迟到的绑定。
+        ClassLoader loader = pluginClassLoader;
+        if (!Objects.equals(previous, pluginPackage)) {
+            TabooLib.unbindContextHolder(loader, previous, this);
+        }
+        TabooLib.bindContextHolder(loader, pluginPackage, this);
+        if (isClosed() || !Objects.equals(this.pluginPackage, pluginPackage)) {
+            TabooLib.unbindContextHolder(loader, pluginPackage, this);
         }
         return this;
     }
@@ -240,7 +195,10 @@ public final class PluginContext implements AutoCloseable {
      * @return 当前上下文实例
      */
     public PluginContext parent(@Nullable PluginContext parent) {
-        this.parent = parent;
+        synchronized (scope) {
+            scope.requireOpen();
+            this.parent = parent;
+        }
         return this;
     }
 
@@ -279,11 +237,13 @@ public final class PluginContext implements AutoCloseable {
      * @param classLoader 待绑定的附属类加载器（为 {@code null} 或上下文已关闭时忽略）
      */
     public void attachClassLoader(@Nullable ClassLoader classLoader) {
-        if (classLoader == null || closed) {
-            return;
+        synchronized (scope) {
+            if (classLoader == null || isClosed()) {
+                return;
+            }
+            boundClassLoaders.add(classLoader);
+            TabooLib.registerContext(classLoader, this);
         }
-        boundClassLoaders.add(classLoader);
-        TabooLib.registerContext(classLoader, this);
     }
 
     /**
@@ -385,32 +345,27 @@ public final class PluginContext implements AutoCloseable {
      * @param runnable  待执行任务
      */
     public void registerLifeCycleTask(LifeCycle lifeCycle, int priority, final Runnable runnable) {
-        if (currentLifeCycle.ordinal() >= lifeCycle.ordinal()) {
-            runnable.run();
-            return;
-        }
-        LifeCycleTask task = new LifeCycleTask() {
-            @Override
-            public int priority() {
-                return priority;
-            }
-
-            @Override
-            public void run() {
-                runnable.run();
-            }
-        };
-        boolean runImmediately = false;
         synchronized (lifeCycleTasks) {
-            if (currentLifeCycle.ordinal() >= lifeCycle.ordinal()) {
-                runImmediately = true;
-            } else {
-                lifeCycleTasks.computeIfAbsent(lifeCycle, k -> new ArrayList<LifeCycleTask>()).add(task);
+            scope.requireOpen();
+            if (currentLifeCycle.ordinal() < lifeCycle.ordinal()) {
+                List<LifeCycleTask> pending = lifeCycleTasks.computeIfAbsent(lifeCycle, k -> new ArrayList<>());
+                pending.add(new LifeCycleTask() {
+                    @Override
+                    public int priority() {
+                        return priority;
+                    }
+
+                    @Override
+                    public void run() {
+                        runnable.run();
+                    }
+                });
+                return;
             }
         }
-        if (runImmediately) {
-            runnable.run();
-        }
+
+        // 目标阶段已到达，在队列锁外执行插件代码。
+        runnable.run();
     }
 
     /**
@@ -420,10 +375,7 @@ public final class PluginContext implements AutoCloseable {
      * @return 按优先级升序排列的任务列表（无任务时返回空列表）
      */
     public List<LifeCycleTask> drainLifeCycleTasks(LifeCycle lifeCycle) {
-        List<LifeCycleTask> removed;
-        synchronized (lifeCycleTasks) {
-            removed = lifeCycleTasks.remove(lifeCycle);
-        }
+        List<LifeCycleTask> removed = lifeCycleTasks.remove(lifeCycle);
         if (removed == null || removed.isEmpty()) {
             return Collections.<LifeCycleTask>emptyList();
         }
@@ -439,9 +391,8 @@ public final class PluginContext implements AutoCloseable {
      * @return 对应值或 {@code null}
      */
     @Nullable
-    @SuppressWarnings("unchecked")
     public <T> T get(@NotNull ContextKey<T> key) {
-        return (T) data.get(key);
+        return scope.get(key);
     }
 
     /**
@@ -454,19 +405,18 @@ public final class PluginContext implements AutoCloseable {
      * @return 已存在或新创建的非空作用域值
      */
     @NotNull
-    @SuppressWarnings("unchecked")
     public <T> T getOrPut(@NotNull ContextKey<T> key, @NotNull Supplier<? extends T> supplier) {
-        Object existing = data.get(key);
-        if (existing != null) {
-            return (T) existing;
-        }
-        // 在桶锁外执行工厂方法，彻底规避嵌套 getOrPut(otherKey) 触发 ConcurrentHashMap Recursive update
-        T created = supplier.get();
-        if (created == null) {
-            throw new NullPointerException("ContextKey supplier returned null for: " + key);
-        }
-        Object prev = data.putIfAbsent(key, created);
-        return prev != null ? (T) prev : created;
+        return scope.getOrPut(key, supplier);
+    }
+
+    /** 同一上下文的单例工厂串行执行，可嵌套初始化其他键，禁止等待其他初始化线程。 */
+    public <T> T getOrCreateOnce(ContextKey<T> key, Supplier<? extends T> factory) {
+        return scope.getOrCreateOnce(key, factory);
+    }
+
+    /** 独占资源键。创建成功后与关闭回调一起发布，卸载期间迟到的资源立即释放。 */
+    public <T extends AutoCloseable> T getOrCreateResource(ContextKey<T> key, Supplier<? extends T> factory) {
+        return scope.getOrCreateResource(key, factory);
     }
 
     /**
@@ -478,9 +428,8 @@ public final class PluginContext implements AutoCloseable {
      * @return 先前关联的旧值或 {@code null}
      */
     @Nullable
-    @SuppressWarnings("unchecked")
     public <T> T put(@NotNull ContextKey<T> key, @NotNull T value) {
-        return (T) data.put(key, value);
+        return scope.put(key, value);
     }
 
     /**
@@ -492,9 +441,8 @@ public final class PluginContext implements AutoCloseable {
      * @return 已存在的旧值；首次写入成功时返回 {@code null}
      */
     @Nullable
-    @SuppressWarnings("unchecked")
     public <T> T putIfAbsent(@NotNull ContextKey<T> key, @NotNull T value) {
-        return (T) data.putIfAbsent(key, value);
+        return scope.putIfAbsent(key, value);
     }
 
     /**
@@ -505,9 +453,8 @@ public final class PluginContext implements AutoCloseable {
      * @return 被移除的旧值或 {@code null}
      */
     @Nullable
-    @SuppressWarnings("unchecked")
     public <T> T remove(@NotNull ContextKey<T> key) {
-        return (T) data.remove(key);
+        return scope.remove(key);
     }
 
     /**
@@ -524,66 +471,21 @@ public final class PluginContext implements AutoCloseable {
      */
     @NotNull
     public AutoCloseable registerCloseable(@Nullable AutoCloseable closeable) {
-        if (closeable == null) {
-            return NOOP_CLOSEABLE;
-        }
-        CloseableNode node = null;
-        int warnCount = 0;
-        synchronized (closeLock) {
-            if (!closed) {
-                node = new CloseableNode(closeable);
-                warnCount = appendNodeLocked(node);
-            }
-        }
-        if (node == null) {
-            closeQuietly(closeable);
-            return NOOP_CLOSEABLE;
-        }
-        if (warnCount > 0) {
-            warnCloseableHighWater(warnCount, closeable);
-        }
-        return node;
+        return scope.register(closeable);
     }
 
     /**
      * 按键幂等注册随插件卸载一起释放的单例清理资源：同一 {@code key} 在当前上下文生命周期内最多只会挂载一次。
      * <p>
      * 适用于插件级单例服务与按插件聚合的清理表，避免在高频路径反复累积强引用节点；
-     * 若上下文已关闭，则立即静默关闭 {@code closeable} 并返回 {@code false}。
+     * 若上下文已关闭，则立即关闭 {@code closeable} 并返回 {@code false}。
      *
      * @param key       去重键（推荐传入静态 {@link ContextKey}、服务类 {@link Class} 或静态常量对象，不可为 {@code null}）
      * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略并返回 {@code false}）
      * @return 本次调用实际完成挂载返回 {@code true}；若该 {@code key} 已挂载、参数为空或上下文已关闭则返回 {@code false}
      */
     public boolean registerCloseableOnce(@NotNull Object key, @Nullable AutoCloseable closeable) {
-        Objects.requireNonNull(key, "key");
-        if (closeable == null) {
-            return false;
-        }
-        boolean closeImmediately = false;
-        boolean registered = false;
-        int warnCount = 0;
-        synchronized (closeLock) {
-            if (closed) {
-                closeImmediately = true;
-            } else {
-                if (onceCloseableKeys == null) {
-                    onceCloseableKeys = new HashSet<>();
-                }
-                if (onceCloseableKeys.add(key)) {
-                    warnCount = appendNodeLocked(new CloseableNode(closeable));
-                    registered = true;
-                }
-            }
-        }
-        if (closeImmediately) {
-            closeQuietly(closeable);
-            return false;
-        }
-        if (warnCount > 0) {
-            warnCloseableHighWater(warnCount, closeable);
-        }
-        return registered;
+        return scope.registerOnce(key, closeable);
     }
 
     /**
@@ -592,85 +494,26 @@ public final class PluginContext implements AutoCloseable {
      * @return 当前挂载的关闭回调数量
      */
     public int getCloseableCount() {
-        synchronized (closeLock) {
-            return closeableCount;
-        }
+        return scope.closeableCount();
     }
 
-    private int appendNodeLocked(CloseableNode node) {
-        if (closeableTail == null) {
-            closeableHead = node;
-            closeableTail = node;
-        } else {
-            closeableTail.next = node;
-            node.prev = closeableTail;
-            closeableTail = node;
-        }
-        closeableCount++;
-        if (closeableCount >= nextCloseableWarnThreshold) {
-            int reached = closeableCount;
-            nextCloseableWarnThreshold = nextCloseableWarnThreshold <= (Integer.MAX_VALUE / 4)
-                    ? nextCloseableWarnThreshold * 4
-                    : Integer.MAX_VALUE;
-            return reached;
-        }
-        return 0;
+    /**
+     * 按回调实现类统计当前仍挂载的关闭节点。
+     * <p>
+     * 只在查询和高水位告警时扫描，正常注册不采集堆栈，也不额外持有回调或类加载器。
+     * 同一个实现类可能来自多个调用点，数量表示活跃节点数，不能直接认定为泄漏。
+     *
+     * @param limit 最多返回的来源数量，必须大于零
+     * @return 按数量降序排列的快照，数量相同时按类名排序
+     */
+    @NotNull
+    public Map<String, Integer> topCloseableSources(int limit) {
+        return scope.topCloseableSources(limit);
     }
 
-    private void warnCloseableHighWater(int count, AutoCloseable sample) {
-        String callerSummary = captureCallerSummary();
-        TabooLib.warning(
-                "PluginContext ''{0}'' closeableCount reached {1,number,#} (sample={2}, caller={3}). "
-                        + "Detach short-lived handles returned by registerCloseable(...) on completion, "
-                        + "or use registerCloseableOnce(key, closeable) for plugin-lifetime cleanup.",
-                pluginId,
-                count,
-                sample.getClass().getName(),
-                callerSummary
-        );
-    }
-
-    private static String captureCallerSummary() {
-        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
-        String selfName = PluginContext.class.getName();
-        StringBuilder sb = new StringBuilder();
-        int frames = 0;
-        for (int i = 1; i < stack.length && frames < 3; i++) {
-            StackTraceElement el = stack[i];
-            String cls = el.getClassName();
-            if (cls.equals(selfName) || cls.startsWith("java.lang.Thread")) {
-                continue;
-            }
-            if (frames > 0) {
-                sb.append(" <- ");
-            }
-            sb.append(cls).append('.').append(el.getMethodName());
-            if (el.getLineNumber() > 0) {
-                sb.append(':').append(el.getLineNumber());
-            }
-            frames++;
-        }
-        return frames > 0 ? sb.toString() : "unknown";
-    }
-
-    private void unlinkNodeLocked(CloseableNode node) {
-        CloseableNode p = node.prev;
-        CloseableNode n = node.next;
-        if (p != null) {
-            p.next = n;
-        } else {
-            closeableHead = n;
-        }
-        if (n != null) {
-            n.prev = p;
-        } else {
-            closeableTail = p;
-        }
-        node.prev = null;
-        node.next = null;
-        node.action = null;
-        node.linked = false;
-        closeableCount--;
+    /** 开始关闭后返回本次卸载报告，尚未关闭时返回 null。 */
+    public CloseReport getCloseReport() {
+        return scope.report();
     }
 
     /**
@@ -679,7 +522,7 @@ public final class PluginContext implements AutoCloseable {
      * @return 已关闭返回 {@code true}
      */
     public boolean isClosed() {
-        return closed;
+        return scope.report() != null;
     }
 
     /**
@@ -688,65 +531,31 @@ public final class PluginContext implements AutoCloseable {
      */
     @Override
     public void close() {
-        List<AutoCloseable> snapshot;
-        synchronized (closeLock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            snapshot = new ArrayList<>(closeableCount);
-            // 从尾向头收集以保持逆序关闭，同时彻底断开链表与 action 强引用
-            CloseableNode cursor = closeableTail;
-            while (cursor != null) {
-                CloseableNode prev = cursor.prev;
-                if (cursor.action != null) {
-                    snapshot.add(cursor.action);
-                }
-                cursor.prev = null;
-                cursor.next = null;
-                cursor.action = null;
-                cursor.linked = false;
-                cursor = prev;
-            }
-            closeableHead = null;
-            closeableTail = null;
-            closeableCount = 0;
-            onceCloseableKeys = null;
-            nextCloseableWarnThreshold = CLOSEABLE_WARN_INITIAL_THRESHOLD;
+        CloseReport report = scope.close(pluginClassLoader);
+        if (report == null) {
+            return;
         }
-        // 在锁外逆序关闭已注册资源，避免回调重入 registerCloseable/registerCloseableOnce 引发死锁
-        for (AutoCloseable closeable : snapshot) {
-            closeQuietly(closeable);
-        }
-        ClassLoader primaryLoader = pluginClassLoader;
-        String pkg = pluginPackage;
-        if (primaryLoader != null) {
-            if (pkg != null && !pkg.isEmpty()) {
-                TabooLib.unbindContextHolder(primaryLoader, pkg, this);
-            }
-            TabooLib.unregisterContext(primaryLoader, this);
-        }
-        for (ClassLoader extraLoader : boundClassLoaders) {
-            TabooLib.unregisterContext(extraLoader, this);
+
+        unbindClassLoaders();
+        lifeCycleTasks.clear(); // 丢弃未到达阶段的任务
+        releasePluginReferences();
+        report.finish();
+    }
+
+    /** 清理回调执行完毕后，解除打包生成的 Holder 以及主、附属加载器的上下文绑定。 */
+    private void unbindClassLoaders() {
+        TabooLib.unbindContextHolder(pluginClassLoader, pluginPackage, this);
+        TabooLib.unregisterContext(pluginClassLoader, this);
+        for (ClassLoader loader : boundClassLoaders) {
+            TabooLib.unregisterContext(loader, this);
         }
         boundClassLoaders.clear();
-        lifeCycleTasks.clear();
-        data.clear();
-        // 主动断开对插件原生对象、父上下文与类加载器的强引用，确保热卸载后可被完整 GC
+    }
+
+    /** 主动断开对插件原生对象、父上下文与类加载器的强引用，确保热卸载后可被完整 GC。 */
+    private void releasePluginReferences() {
         nativePlugin = null;
         pluginClassLoader = null;
         parent = null;
-    }
-
-    /**
-     * 静默关闭单个资源句柄，忽略任何异常以免阻断其余资源清理。
-     *
-     * @param closeable 待关闭资源
-     */
-    private static void closeQuietly(AutoCloseable closeable) {
-        try {
-            closeable.close();
-        } catch (Throwable ignored) {
-        }
     }
 }
