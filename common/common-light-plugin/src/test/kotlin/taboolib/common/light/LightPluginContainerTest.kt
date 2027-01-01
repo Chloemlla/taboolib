@@ -12,14 +12,20 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import taboolib.boot.ClassLoaderBridge
 import taboolib.boot.Environment
 import taboolib.common.LifeCycle
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.kernel.KernelHooks
 import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
+import java.lang.ref.WeakReference
+import java.net.URL
 import java.net.URLClassLoader
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
 import javax.tools.ToolProvider
 
 class LightPluginContainerTest {
@@ -513,6 +519,323 @@ class LightPluginContainerTest {
             if (prevDir == null) System.clearProperty("taboolib.light-plugins") else System.setProperty("taboolib.light-plugins", prevDir)
             if (prevData == null) System.clearProperty("taboolib.light-plugins-data") else System.setProperty("taboolib.light-plugins-data", prevData)
         }
+    }
+
+    @Test
+    fun `local class resolution bypasses parent CNFE storm while preserving parent-first contract and DAG isolation`() {
+        val grandParentJar = compileJarFile("grandparent.jar", mapOf(
+            "com.server.api.ServerApi" to "package com.server.api; public final class ServerApi { public static String origin() { return \"grandParent\"; } }",
+        ))
+        val libraryJar = compileJarFile("library.jar", mapOf(
+            "com.taboo.shared.SharedRuntime" to "package com.taboo.shared; public final class SharedRuntime { public static String origin() { return \"libraryLoader\"; } }",
+        ))
+        val hostJar = compileJarFile("host.jar", mapOf(
+            "com.host.api.HostApi" to "package com.host.api; public final class HostApi { public static String origin() { return \"host\"; } }",
+        ))
+        // 故意打入与 grandParent / libraryLoader / host 同名的类，严格验证 parent-first 零退化
+        val rootJar = compileJarFile("root.jar", mapOf(
+            "com.light.root.RootService" to """
+                package com.light.root;
+                public final class RootService {
+                    public static final class Payload { public final String tag; public Payload(String tag) { this.tag = tag; } }
+                    public static String greet(String who) { return new Payload("root:" + who).tag; }
+                }
+            """.trimIndent(),
+            "com.host.api.HostApi" to "package com.host.api; public final class HostApi { public static String origin() { return \"light-shaded\"; } }",
+            "com.server.api.ServerApi" to "package com.server.api; public final class ServerApi { public static String origin() { return \"light-shaded\"; } }",
+            "com.taboo.shared.SharedRuntime" to "package com.taboo.shared; public final class SharedRuntime { public static String origin() { return \"light-shaded\"; } }",
+        ))
+        val leftJar = compileJarFile("left.jar", mapOf(
+            "com.light.left.LeftService" to "package com.light.left; import com.light.root.RootService; public final class LeftService { public static String call() { return \"L->\" + RootService.greet(\"left\"); } }",
+        ), classpath = listOf(rootJar))
+        val rightJar = compileJarFile("right.jar", mapOf(
+            "com.light.right.RightService" to "package com.light.right; import com.light.root.RootService; public final class RightService { public static String call() { return \"R->\" + RootService.greet(\"right\"); } }",
+        ), classpath = listOf(rootJar))
+        val consumerJar = compileJarFile("consumer.jar", mapOf(
+            "com.light.consumer.ConsumerApp" to """
+                package com.light.consumer;
+                import com.host.api.HostApi;
+                import com.server.api.ServerApi;
+                import com.taboo.shared.SharedRuntime;
+                import com.light.left.LeftService;
+                import com.light.right.RightService;
+                public final class ConsumerApp {
+                    public static String summary() {
+                        return HostApi.origin() + "|" + ServerApi.origin() + "|" + SharedRuntime.origin() + "|" + LeftService.call() + "|" + RightService.call();
+                    }
+                }
+            """.trimIndent(),
+        ), classpath = listOf(rootJar, leftJar, rightJar, hostJar, grandParentJar, libraryJar))
+        val siblingJar = compileJarFile("sibling.jar", mapOf(
+            "com.light.sibling.SiblingOnly" to "package com.light.sibling; public final class SiblingOnly {}",
+        ))
+
+        val grandParent = URLClassLoader(arrayOf(grandParentJar.toURI().toURL()), javaClass.classLoader)
+        val libraryLoader = URLClassLoader(arrayOf(libraryJar.toURI().toURL()), null)
+        val countingParent = CountingPaperLikeParentClassLoader(arrayOf(hostJar.toURI().toURL()), grandParent, libraryLoader)
+        val root = LightPluginClassLoader("root", rootJar, countingParent)
+        val left = LightPluginClassLoader("left", leftJar, countingParent, listOf(root))
+        val right = LightPluginClassLoader("right", rightJar, countingParent, listOf(root))
+        val consumer = LightPluginClassLoader("consumer", consumerJar, countingParent, listOf(left, right))
+        val sibling = LightPluginClassLoader("sibling", siblingJar, countingParent)
+
+        try {
+            val appClass = consumer.loadClass("com.light.consumer.ConsumerApp")
+            assertSame(consumer, appClass.classLoader)
+            assertEquals("host|grandParent|libraryLoader|L->root:left|R->root:right", appClass.getMethod("summary").invoke(null))
+
+            // ① 自有与依赖 DAG 命中且父链无该类时，0 次向 parent.loadClass 抛 ClassNotFoundException、0 次触发跨插件 Group 查找
+            assertEquals(0, countingParent.cnfeThrown.get())
+            assertEquals(0, countingParent.groupLookups.get())
+
+            // ② parent / grandParent / libraryLoader 与 stagedJar 同时拥有同名类时，100% 返回父链中的 Class
+            for (loader in listOf(root, consumer)) {
+                assertSame(countingParent, loader.loadClass("com.host.api.HostApi").classLoader)
+                assertSame(grandParent, loader.loadClass("com.server.api.ServerApi").classLoader)
+                assertSame(libraryLoader, loader.loadClass("com.taboo.shared.SharedRuntime").classLoader)
+            }
+            assertEquals(0, countingParent.cnfeThrown.get())
+
+            // ③ 菱形依赖 DAG 类唯一性 & 未声明依赖兄弟物理隔离
+            val rootClass = consumer.loadClass("com.light.root.RootService")
+            assertSame(root, rootClass.classLoader)
+            assertSame(left.loadClass("com.light.root.RootService"), rootClass)
+            assertSame(right.loadClass("com.light.root.RootService"), rootClass)
+            assertThrows(ClassNotFoundException::class.java) { consumer.loadClass("com.light.sibling.SiblingOnly") }
+            assertThrows(ClassNotFoundException::class.java) { sibling.loadClass("com.light.root.RootService") }
+            assertEquals(2, countingParent.cnfeThrown.get())
+        } finally {
+            listOf(sibling, consumer, right, left, root, countingParent, libraryLoader, grandParent).forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun `hot reload and dynamic addURL load new classes with zero parent CNFE and release old loader`() {
+        val countingParent = CountingPaperLikeParentClassLoader(emptyArray(), javaClass.classLoader, null)
+        val customHost = PluginContext("CountingHost", "1.0.0", tempDir, null, countingParent, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+        val coreClasspath = listOf(File(PluginContext::class.java.protectionDomain.codeSource.location.toURI()))
+        val holderSrc = "package com.light.hot.boot; import taboolib.common.runtime.PluginContext; public final class PluginContextHolder { public static void bind(PluginContext c) {} public static void unbind(PluginContext c) {} }"
+        val reloadDir = File(tempDir, "reload-light")
+
+        LightPluginContainer(customHost, reloadDir).use { reloadContainer ->
+            compileJarFile(
+                File(reloadDir, "hot-mod.jar"),
+                mapOf(
+                    "com.light.hot.HotService" to "package com.light.hot; public final class HotService { public static String version() { return \"v1\"; } }",
+                    "com.light.hot.boot.PluginContextHolder" to holderSrc,
+                ),
+                classpath = coreClasspath,
+                extraEntries = mapOf(FakePlatform.DESCRIPTOR_ENTRY to "name=hot-mod\nversion=1.0.0\nmain=com.light.hot.HotService\n"),
+            )
+            assertTrue(reloadContainer.load(File("hot-mod")).success)
+            val v1Ref = loadHotVersionAndCaptureWeakLoader(reloadContainer, "v1")
+            assertEquals(0, countingParent.cnfeThrown.get())
+
+            compileJarFile(
+                File(reloadDir, "hot-mod.jar"),
+                mapOf(
+                    "com.light.hot.HotService" to "package com.light.hot; public final class HotService { public static String version() { return \"v2:\" + HotExtra.tag(); } }",
+                    "com.light.hot.HotExtra" to "package com.light.hot; public final class HotExtra { public static String tag() { return \"extra\"; } }",
+                    "com.light.hot.boot.PluginContextHolder" to holderSrc,
+                ),
+                classpath = coreClasspath,
+                extraEntries = mapOf(FakePlatform.DESCRIPTOR_ENTRY to "name=hot-mod\nversion=2.0.0\nmain=com.light.hot.HotService\n"),
+            )
+            assertTrue(reloadContainer.reload("hot-mod").success)
+            val v2Loader = reloadContainer.get("hot-mod")!!.classLoader
+            assertEquals("v2:extra", v2Loader.loadClass("com.light.hot.HotService").getMethod("version").invoke(null))
+            assertEquals(0, countingParent.cnfeThrown.get())
+
+            repeat(5) {
+                System.gc()
+                Thread.sleep(15)
+                if (v1Ref.get() == null) return@repeat
+            }
+            assertNull(v1Ref.get())
+        }
+
+        // 动态 addURL（如 @NMSProxy 临时转译 JAR）同样零父异常加载
+        val baseJar = writeJar(File(tempDir, "empty-base.jar"))
+        val dynamicJar = compileJarFile("dynamic-proxy.jar", mapOf(
+            "com.light.dyn.TranslatedProxy" to "package com.light.dyn; public final class TranslatedProxy { public static String ping() { return \"pong\"; } }",
+        ))
+        LightPluginClassLoader("dyn", baseJar, countingParent).use { cl ->
+            ClassLoaderBridge.addUrl(cl, dynamicJar.toURI().toURL())
+            assertTrue(cl.canResolveClassResource("com/light/dyn/TranslatedProxy.class"))
+            val proxyCls = cl.loadClass("com.light.dyn.TranslatedProxy")
+            assertSame(cl, proxyCls.classLoader)
+            assertEquals("pong", proxyCls.getMethod("ping").invoke(null))
+            assertEquals(0, countingParent.cnfeThrown.get())
+        }
+        countingParent.close()
+    }
+
+    @Test
+    fun `loadAll parallel preparation mounts DAG reuses ownClasses and index-reflex cache and leaks zero staged jars`() {
+        val countingParent = CountingPaperLikeParentClassLoader(emptyArray(), javaClass.classLoader, null)
+        val parallelDir = File(tempDir, "parallel-light")
+        val customHost = PluginContext("ParallelHost", "1.0.0", tempDir, null, countingParent, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+        val coreCp = listOf(File(PluginContext::class.java.protectionDomain.codeSource.location.toURI()))
+
+        fun buildJar(id: String, cls: String, code: String, depend: List<String> = emptyList(), cp: List<File> = emptyList()): File {
+            val pkg = cls.substringBeforeLast('.')
+            val holder = "$pkg.boot.PluginContextHolder" to
+                "package $pkg.boot; import taboolib.common.runtime.PluginContext; public final class PluginContextHolder { public static void bind(PluginContext c) {} public static void unbind(PluginContext c) {} }"
+            val desc = "name=$id\nversion=1.0.0\nmain=$cls\ndepend=${depend.joinToString(",")}"
+            return compileJarFile(
+                File(parallelDir, "$id.jar"),
+                mapOf(cls to code, holder),
+                classpath = coreCp + cp,
+                extraEntries = mapOf(FakePlatform.DESCRIPTOR_ENTRY to desc),
+            ).also { org.tabooproject.reflex.index.ClassIndexWriter.appendToJar(it, taboolib.common.io.TABOOLIB_INDEX_ENTRY) }
+        }
+
+        val p1Jar = buildJar("p1", "com.light.p1.P1Api", "package com.light.p1; @Deprecated public final class P1Api { public static String tag() { return \"p1\"; } }")
+        buildJar("p2", "com.light.p2.P2Service", "package com.light.p2; import com.light.p1.P1Api; @Deprecated public final class P2Service { public static String call() { return P1Api.tag() + \"->p2\"; } }", listOf("p1"), listOf(p1Jar))
+        val p3Jar = buildJar("p3-fail", "com.light.p3.P3Bad", "package com.light.p3; @Deprecated public final class P3Bad {}")
+        buildJar("p4-down", "com.light.p4.P4Skip", "package com.light.p4; import com.light.p3.P3Bad; public final class P4Skip { P3Bad r; }", listOf("p3-fail"), listOf(p3Jar))
+        buildJar("p5-miss", "com.light.p5.P5Miss", "package com.light.p5; public final class P5Miss {}", listOf("absent-dep"))
+        val p6Jar = buildJar("p6-ok", "com.light.p6.P6Ok", "package com.light.p6; @Deprecated public final class P6Ok { public static String ok() { return \"p6\"; } }")
+        File(parallelDir, "p7-corrupt.jar").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(0x13, 0x37)) }
+
+        val seededCaches = listOf(Triple("p1", p1Jar, "com.light.p1.P1Api"), Triple("p6-ok", p6Jar, "com.light.p6.P6Ok")).map { (id, jar, cls) ->
+            URLClassLoader(arrayOf(jar.toURI().toURL()), countingParent).use { cl ->
+                PluginContext(id, "1.0.0", tempDir, jar, cl, Any()).use { ctx ->
+                    taboolib.common.BinaryCache.bindSourcePath(ctx, jar.canonicalPath)
+                    java.util.jar.JarFile(jar).use { jf -> assertNotEquals(null, taboolib.common.io.PluginClassIndex.resolve(cls, ctx) { jf }) }
+                    taboolib.common.io.PluginClassIndex.flushReflexCache(ctx)
+                    taboolib.common.io.PluginClassIndex.reflexCacheName(ctx)
+                }
+            }
+        }
+
+        platform.failOnEnable += "p3-fail"
+        try {
+            assertNotEquals(null, taboolib.common.io.PluginClassIndex.readReflexCacheBytes("p1", p1Jar.canonicalPath, p1Jar))
+            // 挂载前删除磁盘缓存，确保下面命中只能来自并行预备阶段预读注入的 reflexCacheBytes（绝非主线程回退读盘）
+            LightPluginContainer(customHost, parallelDir).use { c ->
+                val results = c.loadAll()
+                seededCaches.forEach(taboolib.common.BinaryCache::drop)
+                assertEquals(3, results.count { it.success })
+                assertEquals(listOf("p1", "p6-ok", "p2"), c.list().map { it.id })
+                val (p1, p2, p6) = Triple(c.get("p1")!!, c.get("p2")!!, c.get("p6-ok")!!)
+                assertEquals("p1->p2", p2.classLoader.loadClass("com.light.p2.P2Service").getMethod("call").invoke(null))
+                assertEquals(0, countingParent.cnfeThrown.get())
+                assertEquals("com.light.p1.P1Api", taboolib.common.io.PluginClassIndex.resolve("com.light.p1.P1Api", p1.context) { org.junit.jupiter.api.Assertions.fail("Must hit pre-seeded cache") }?.name)
+                assertEquals(setOf(p1.stagedJar, p2.stagedJar, p6.stagedJar), c.stagingDir.listFiles()?.toSet().orEmpty())
+            }
+            assertTrue(File(parallelDir, ".runtime").listFiles().isNullOrEmpty())
+        } finally {
+            platform.failOnEnable.remove("p3-fail")
+            seededCaches.forEach(taboolib.common.BinaryCache::drop)
+            countingParent.close()
+        }
+    }
+
+    @Test
+    fun `scanOwnClasses indexes multi-release entries and pre-supplied set skips JarFile reopen`() {
+        val mrJar = File(tempDir, "mr.jar")
+        val major = taboolib.common.BinaryCache.currentJvmMajorVersion()
+        JarOutputStream(mrJar.outputStream()).use { jos ->
+            listOf("com/mr/Base.class", "META-INF/versions/$major/com/mr/Active.class", "META-INF/versions/${major + 10}/com/mr/Future.class", "module-info.class").forEach {
+                jos.putNextEntry(JarEntry(it)); jos.write(0); jos.closeEntry()
+            }
+        }
+        assertEquals(setOf("com/mr/Base.class", "META-INF/versions/$major/com/mr/Active.class".substringAfter("$major/")), LightPluginClassLoader.scanOwnClasses(mrJar))
+        URLClassLoader(emptyArray(), javaClass.classLoader).use { parent ->
+            LightPluginClassLoader("pre", writeJar(File(tempDir, "empty.jar")), parent, ownClasses = setOf("com/pre/Only.class")).use { cl ->
+                assertTrue(cl.canResolveClassResource("com/pre/Only.class"))
+                assertFalse(cl.canResolveClassResource("com/pre/Other.class"))
+            }
+        }
+    }
+
+    private fun loadHotVersionAndCaptureWeakLoader(targetContainer: LightPluginContainer, expected: String): WeakReference<LightPluginClassLoader> {
+        val loader = targetContainer.get("hot-mod")!!.classLoader
+        assertEquals(expected, loader.loadClass("com.light.hot.HotService").getMethod("version").invoke(null))
+        return WeakReference(loader)
+    }
+
+    /** 模拟 Paper `PluginClassLoader`：`getResource` 仅检索自身与 [libraryLoader]，`loadClass` 未命中时计入跨插件 Group 与 CNFE。 */
+    private class CountingPaperLikeParentClassLoader(
+        urls: Array<URL>,
+        parent: ClassLoader?,
+        private val libraryLoader: ClassLoader?,
+    ) : URLClassLoader(urls, parent) {
+
+        val cnfeThrown = AtomicInteger(0)
+        val groupLookups = AtomicInteger(0)
+
+        override fun getResource(name: String): URL? = findResource(name) ?: libraryLoader?.getResource(name)
+
+        override fun loadClass(name: String, resolve: Boolean): Class<*> {
+            try {
+                return super.loadClass(name, resolve)
+            } catch (_: ClassNotFoundException) {
+            }
+            if (libraryLoader != null) {
+                try {
+                    return libraryLoader.loadClass(name).also { if (resolve) resolveClass(it) }
+                } catch (_: ClassNotFoundException) {
+                }
+            }
+            groupLookups.incrementAndGet()
+            cnfeThrown.incrementAndGet()
+            throw ClassNotFoundException(name)
+        }
+    }
+
+    private fun compileJarFile(
+        fileName: String,
+        sources: Map<String, String>,
+        classpath: List<File> = emptyList(),
+        extraEntries: Map<String, String> = emptyMap(),
+    ): File = compileJarFile(File(tempDir, fileName), sources, classpath, extraEntries)
+
+    private fun compileJarFile(
+        outJar: File,
+        sources: Map<String, String>,
+        classpath: List<File> = emptyList(),
+        extraEntries: Map<String, String> = emptyMap(),
+    ): File {
+        val work = File(tempDir, "compile-${outJar.nameWithoutExtension}-${System.nanoTime()}").apply { mkdirs() }
+        val srcDir = File(work, "src").apply { mkdirs() }
+        val outDir = File(work, "out").apply { mkdirs() }
+        val javaFiles = sources.map { (fqcn, code) ->
+            File(srcDir, "${fqcn.replace('.', '/')}.java").apply {
+                parentFile.mkdirs()
+                writeText(code)
+            }
+        }
+        val compiler = ToolProvider.getSystemJavaCompiler() ?: error("JDK compiler unavailable")
+        val args = mutableListOf("-d", outDir.absolutePath)
+        if (classpath.isNotEmpty()) {
+            args += listOf("-cp", classpath.joinToString(File.pathSeparator) { it.absolutePath })
+        }
+        args += javaFiles.map { it.absolutePath }
+        assertEquals(0, compiler.run(null, null, null, *args.toTypedArray()), "Failed to compile ${outJar.name}")
+
+        outJar.parentFile.mkdirs()
+        JarOutputStream(outJar.outputStream()).use { jar ->
+            val rootPath = outDir.toPath()
+            outDir.walkTopDown().filter { it.isFile }.forEach { clsFile ->
+                jar.putNextEntry(JarEntry(rootPath.relativize(clsFile.toPath()).toString().replace(File.separatorChar, '/')))
+                jar.write(clsFile.readBytes())
+                jar.closeEntry()
+            }
+            for ((entryName, text) in extraEntries) {
+                jar.putNextEntry(JarEntry(entryName))
+                jar.write(text.toByteArray(Charsets.UTF_8))
+                jar.closeEntry()
+            }
+        }
+        return outJar
     }
 
     private fun compileIsolatedClass(pkg: String, simpleName: String): URLClassLoader {
